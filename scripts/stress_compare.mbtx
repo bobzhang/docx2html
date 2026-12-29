@@ -1,0 +1,902 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+struct SourceManifest {
+  name : String
+  url : String
+}
+
+///|
+struct VendoredFixtureSpec {
+  label : String
+  url : String
+}
+
+///|
+struct Candidate {
+  source : String
+  url : String
+  size_bytes : Int64
+}
+
+///|
+struct Fixture {
+  label : String
+  url : String
+  path : String
+  size_bytes : Int64
+}
+
+///|
+struct Options {
+  mut count : Int32
+  mut max_probe : Int32
+  mut min_size : Int64
+  mut concurrency : Int32
+  mut timeout_ms : Int32
+  mut refresh_corpus : Bool
+}
+
+///|
+struct ProcessRun {
+  exit_code : Int32?
+  signal : String?
+  ms : Int64
+  stderr : String
+}
+
+///|
+struct OutputStats {
+  path : String
+  size_bytes : Int64
+  sha256 : String
+}
+
+///|
+struct ComparisonResult {
+  fixture : Fixture
+  moon : ProcessRun
+  mammoth : ProcessRun
+  moon_stats : OutputStats
+  mammoth_stats : OutputStats
+  same_output : Bool
+  same_stderr : Bool
+}
+
+///|
+let source_manifests : Array[SourceManifest] = [
+  {
+    name: "docxcorp-legal-en",
+    url: "https://api.docxcorp.us/manifest?type=legal&lang=en&min_confidence=0.8",
+  },
+  {
+    name: "docxcorp-reports-en",
+    url: "https://api.docxcorp.us/manifest?type=reports&lang=en&min_confidence=0.8",
+  },
+  {
+    name: "docxcorp-technical-en",
+    url: "https://api.docxcorp.us/manifest?type=technical&lang=en&min_confidence=0.8",
+  },
+]
+
+///|
+let vendored_fixtures : Array[VendoredFixtureSpec] = [
+  {
+    label: "docxcorp-reports-en-004f20c73314",
+    url: "https://docxcorp.us/documents/004f20c733147e38eda02ebcc052e4649682e7416d315d7764f5feef4ee74f66.docx",
+  },
+  {
+    label: "docxcorp-reports-en-015012bf8890",
+    url: "https://docxcorp.us/documents/015012bf8890aa22cd2c16558d341e488894e95baf99850f714dff8cdb5629fc.docx",
+  },
+  {
+    label: "docxcorp-technical-en-028db84b4b91",
+    url: "https://docxcorp.us/documents/028db84b4b91867f1fcce8b7a5bcad1403ed47fc143e566b4040c47d90c85346.docx",
+  },
+]
+
+///|
+fn main {
+  let options = parse_args(@env.args()) catch {
+    err => {
+      eprintln("Error: \{err}")
+      @env.exit(1)
+    }
+  }
+  run_compare(options) catch {
+    err => {
+      eprintln("Error: \{err}")
+      @env.exit(1)
+    }
+  }
+}
+
+///|
+async fn eprintln(msg : String) -> Unit {
+  @stdio.stderr.text.write(msg + "\n")
+}
+
+///|
+fn path_join(base : String, parts : ArrayView[String]) -> String {
+  let mut p = @path.Path(base)
+  for part in parts {
+    p = p.join(@path.Path(part))
+  }
+  p.to_string()
+}
+
+///|
+async fn find_repo_root_from(start : String) -> String? {
+  let mut dir = @path.Path(start).normalize()
+  for ;; {
+    if @fs.exists(path_join(dir.to_string(), ["moon.mod"])) &&
+      @fs.exists(path_join(dir.to_string(), ["tests", "stress", "fixtures"])) {
+      return Some(dir.to_string())
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      return None
+    }
+    dir = parent
+  }
+}
+
+///|
+async fn find_repo_root() -> String {
+  let cwd = @fs.realpath(".")
+  if find_repo_root_from(cwd) is Some(found) {
+    return found
+  }
+  let args = @env.args()
+  if args.length() > 0 {
+    let arg0_dir = @path.Path(args[0]).dirname().to_string()
+    if find_repo_root_from(arg0_dir) is Some(found) {
+      return found
+    }
+  }
+  cwd
+}
+
+///|
+async fn run_compare(options : Options) -> Unit {
+  let root = find_repo_root()
+  let work_dir = path_join(root, ["_build", "stress"])
+  let vendored_fixture_dir = path_join(root, ["tests", "stress", "fixtures"])
+  let downloaded_fixture_dir = path_join(work_dir, ["fixtures"])
+  let output_dir = path_join(work_dir, ["outputs"])
+  let report_path = path_join(work_dir, ["report.md"])
+  let moon_binary = path_join(root, [
+    "_build", "native", "debug", "build", "cmd", "docx2html", "docx2html.exe",
+  ])
+
+  if options.refresh_corpus {
+    @fs.mkdir(downloaded_fixture_dir, recursive=true, allow_existing=true)
+  }
+  @fs.mkdir(output_dir, recursive=true, allow_existing=true)
+
+  let mammoth_bin = ensure_original_mammoth(root)
+  build_moonbit_cli(root, options.timeout_ms)
+
+  let fixtures = if options.refresh_corpus {
+    download_fixtures(collect_candidates(options), downloaded_fixture_dir)
+  } else {
+    load_vendored_fixtures(vendored_fixture_dir)
+  }
+
+  let results : Array[ComparisonResult] = []
+  for fixture in fixtures {
+    eprintln(
+      "converting \{fixture.label} (\{format_bytes(fixture.size_bytes)})",
+    )
+    results.push(
+      compare_fixture(
+        root,
+        output_dir,
+        moon_binary,
+        mammoth_bin,
+        fixture,
+        options.timeout_ms,
+      ),
+    )
+  }
+
+  write_report(root, report_path, options, results)
+  eprintln("wrote \{relative(root, report_path)}")
+}
+
+///|
+fn parse_args(raw_args : Array[String]) -> Options raise {
+  let options : Options = {
+    count: 3,
+    max_probe: 80,
+    min_size: 250_000L,
+    concurrency: 8,
+    timeout_ms: 120_000,
+    refresh_corpus: false,
+  }
+  let mut index = 1
+  while index < raw_args.length() {
+    let arg = raw_args[index]
+    match arg {
+      "--count" => {
+        index += 1
+        options.count = parse_positive_int(raw_args.get(index), "--count")
+      }
+      "--max-probe" => {
+        index += 1
+        options.max_probe = parse_positive_int(
+          raw_args.get(index),
+          "--max-probe",
+        )
+      }
+      "--min-size" => {
+        index += 1
+        options.min_size = parse_positive_int64(
+          raw_args.get(index),
+          "--min-size",
+        )
+      }
+      "--concurrency" => {
+        index += 1
+        options.concurrency = parse_positive_int(
+          raw_args.get(index),
+          "--concurrency",
+        )
+      }
+      "--timeout-ms" => {
+        index += 1
+        options.timeout_ms = parse_positive_int(
+          raw_args.get(index),
+          "--timeout-ms",
+        )
+      }
+      "--refresh-corpus" => options.refresh_corpus = true
+      "--help" | "-h" => {
+        print_usage()
+        @env.exit(0)
+      }
+      _ => fail("Unknown option: \{arg}")
+    }
+    index += 1
+  }
+  options
+}
+
+///|
+fn parse_positive_int(value : String?, flag : String) -> Int32 raise {
+  guard value is Some(raw) else { fail("\{flag} expects a positive integer") }
+  let parsed = @string.parse_int(raw) catch {
+    _ => fail("\{flag} expects a positive integer")
+  }
+  guard parsed > 0 else { fail("\{flag} expects a positive integer") }
+  parsed
+}
+
+///|
+fn parse_positive_int64(value : String?, flag : String) -> Int64 raise {
+  guard value is Some(raw) else { fail("\{flag} expects a positive integer") }
+  let parsed = @string.parse_int64(raw) catch {
+    _ => fail("\{flag} expects a positive integer")
+  }
+  guard parsed > 0L else { fail("\{flag} expects a positive integer") }
+  parsed
+}
+
+///|
+fn print_usage() -> Unit {
+  let usage =
+    #|Usage: moon run scripts/stress_compare.mbtx -- [options]
+    #|
+    #|Options:
+    #|  --refresh-corpus   Probe public manifests and download sampled fixtures into _build.
+    #|  --count <n>        Number of corpus fixtures to download with --refresh-corpus. [default: 3]
+    #|  --max-probe <n>    Number of corpus URLs to size-probe per manifest. [default: 80]
+    #|  --min-size <n>     Preferred minimum corpus DOCX byte size. [default: 250000]
+    #|  --concurrency <n>  Concurrent corpus HEAD/download probes. [default: 8]
+    #|  --timeout-ms <n>   Timeout per converter run. [default: 120000]
+    #|
+  println(usage)
+}
+
+///|
+async fn ensure_original_mammoth(root : String) -> String {
+  let mammoth_bin = path_join(root, [".repos", "mammoth", "bin", "mammoth"])
+  let mammoth_js_bin = path_join(root, [
+    ".repos", "mammoth.js", "bin", "mammoth",
+  ])
+  if @fs.exists(mammoth_bin) {
+    return mammoth_bin
+  }
+  if @fs.exists(mammoth_js_bin) {
+    return mammoth_js_bin
+  }
+  fail(
+    "Original Mammoth CLI not found at \{relative(root, mammoth_bin)} or \{relative(root, mammoth_js_bin)}",
+  )
+}
+
+///|
+async fn build_moonbit_cli(root : String, timeout_ms : Int32) -> Unit {
+  eprintln("building MoonBit CLI")
+  let result = run_process(
+    "moon",
+    ["build", "--target", "native", "cmd/docx2html"],
+    root,
+    timeout_ms,
+  )
+  guard result.exit_code is Some(0) else {
+    fail("moon build failed:\n\{result.stderr}")
+  }
+}
+
+///|
+async fn collect_candidates(options : Options) -> Array[Candidate] {
+  eprintln(
+    "probing \{options.max_probe} URLs from each corpus manifest with concurrency \{options.concurrency}",
+  )
+  let urls : Array[(String, String)] = []
+  for source in source_manifests {
+    let text = fetch_text(source.url)
+    let mut added = 0
+    for line_view in text.split("\n") {
+      if added >= options.max_probe {
+        break
+      }
+      let trimmed = line_view.trim().to_owned()
+      if trimmed.has_suffix(".docx") {
+        urls.push((source.name, trimmed))
+        added += 1
+      }
+    }
+  }
+  let unique = dedupe_by_url(urls)
+  let tasks : Array[async () -> Candidate] = []
+  for entry in unique {
+    let (source, url) = entry
+    tasks.push(() => probe_candidate(source, url))
+  }
+  let probed = @async.all(tasks, max_concurrency=options.concurrency)
+  let candidates : Array[Candidate] = []
+  for candidate in probed {
+    if candidate.size_bytes > 0L {
+      candidates.push(candidate)
+    }
+  }
+  candidates.sort_by((left, right) => right.size_bytes.compare(left.size_bytes))
+  let preferred : Array[Candidate] = []
+  for candidate in candidates {
+    if candidate.size_bytes >= options.min_size {
+      preferred.push(candidate)
+    }
+  }
+  let pool = if preferred.length() >= options.count {
+    preferred
+  } else {
+    candidates
+  }
+  let selected : Array[Candidate] = []
+  for i = 0; i < options.count && i < pool.length(); i = i + 1 {
+    selected.push(pool[i])
+  }
+  guard selected.length() > 0 else {
+    fail("No downloadable DOCX candidates were found")
+  }
+  selected
+}
+
+///|
+fn dedupe_by_url(entries : Array[(String, String)]) -> Array[(String, String)] {
+  let seen : Map[String, Bool] = Map([])
+  let result : Array[(String, String)] = []
+  for entry in entries {
+    let (_, url) = entry
+    if !seen.contains(url) {
+      seen[url] = true
+      result.push(entry)
+    }
+  }
+  result
+}
+
+///|
+async fn load_vendored_fixtures(
+  vendored_fixture_dir : String,
+) -> Array[Fixture] {
+  let fixtures : Array[Fixture] = []
+  for spec in vendored_fixtures {
+    let path = path_join(vendored_fixture_dir, ["\{spec.label}.docx"])
+    let size_bytes = @fs.file_size(path)
+    fixtures.push({ label: spec.label, url: spec.url, path, size_bytes, })
+  }
+  fixtures
+}
+
+///|
+fn resolve_redirect_url(base_url : String, location : String) -> String {
+  if location.has_prefix("http://") || location.has_prefix("https://") {
+    return location
+  }
+  let scheme_end = match base_url.find("://") {
+    Some(i) => i + 3
+    None => return location
+  }
+  let rest = base_url[scheme_end:]
+  let origin = match rest.find("/") {
+    Some(slash) => base_url[:scheme_end + slash].to_owned()
+    None => base_url
+  }
+  if location.has_prefix("/") {
+    origin + location
+  } else {
+    origin + "/" + location
+  }
+}
+
+///|
+fn is_redirect(code : Int32) -> Bool {
+  code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+}
+
+///|
+async fn open_http_stream(
+  meth : @http.RequestMethod,
+  url : String,
+) -> (@http.ResponseHeader, @http.ClientConnection) {
+  let mut current_url = url
+  for _ in 0..<5 {
+    let conn = @http.request_stream(meth, current_url)
+    errdefer conn.close()
+    let response = conn.end_request()
+    if is_redirect(response.code) {
+      match response.headers.get(@http.CaseInsensitiveString("location")) {
+        Some(location) => {
+          conn.close()
+          current_url = resolve_redirect_url(current_url, location)
+          continue
+        }
+        None => return (response, conn)
+      }
+    }
+    return (response, conn)
+  }
+  fail("\{url} exceeded redirect limit")
+}
+
+///|
+async fn fetch_text(url : String) -> String {
+  @async.with_timeout(30_000, () => {
+    let (response, conn) = open_http_stream(Get, url)
+    defer conn.close()
+    guard response.code >= 200 && response.code < 300 else {
+      fail("\{url} returned HTTP \{response.code}")
+    }
+    conn.text.read_all()
+  })
+}
+
+///|
+async fn probe_candidate(source : String, url : String) -> Candidate {
+  let size_bytes = @async.with_timeout(20_000, () => {
+    let (response, conn) = open_http_stream(Head, url)
+    defer conn.close()
+    guard response.code >= 200 && response.code < 300 else { return 0L }
+    match response.headers.get(@http.CaseInsensitiveString("content-length")) {
+      Some(raw) => @string.parse_int64(raw.trim()) catch { _ => 0L }
+      None => 0L
+    }
+  }) catch {
+    _ => 0L
+  }
+  { source, url, size_bytes, }
+}
+
+///|
+fn url_docx_id(url : String) -> String {
+  let after_slash = match url.rev_find("/") {
+    Some(i) => url[i + 1:].to_owned()
+    None => url
+  }
+  let clean = match after_slash.find("?") {
+    Some(i) => after_slash[:i].to_owned()
+    None => after_slash
+  }
+  if clean.has_suffix(".docx") {
+    clean[:clean.length() - 5].to_owned()
+  } else {
+    clean
+  }
+}
+
+///|
+fn prefix_chars(s : String, max_len : Int32) -> String {
+  let buf = StringBuilder(capacity=max_len)
+  let mut count = 0
+  for ch in s {
+    if count >= max_len {
+      break
+    }
+    buf.write_char(ch)
+    count += 1
+  }
+  buf.to_string()
+}
+
+///|
+async fn download_fixtures(
+  candidates : Array[Candidate],
+  downloaded_fixture_dir : String,
+) -> Array[Fixture] {
+  let fixtures : Array[Fixture] = []
+  for candidate in candidates {
+    let id = url_docx_id(candidate.url)
+    let label = "\{candidate.source}-\{prefix_chars(id, 12)}"
+    let path = path_join(downloaded_fixture_dir, ["\{label}.docx"])
+    let current_size = if @fs.exists(path) {
+      @fs.file_size(path) catch {
+        _ => 0L
+      }
+    } else {
+      0L
+    }
+    if current_size != candidate.size_bytes {
+      eprintln("downloading \{label} (\{format_bytes(candidate.size_bytes)})")
+      @async.with_timeout(120_000, () => {
+        let (response, conn) = open_http_stream(Get, candidate.url)
+        defer conn.close()
+        guard response.code >= 200 && response.code < 300 else {
+          fail("\{candidate.url} returned HTTP \{response.code}")
+        }
+        let file = @fs.open(path, mode=WriteOnly, create_mode=CreateOrTruncate)
+        defer file.close()
+        file.write_reader(conn)
+      })
+    }
+    let final_size = @fs.file_size(path) catch { _ => candidate.size_bytes }
+    fixtures.push({ label, url: candidate.url, path, size_bytes: final_size, })
+  }
+  fixtures
+}
+
+///|
+async fn compare_fixture(
+  root : String,
+  output_dir : String,
+  moon_binary : String,
+  mammoth_bin : String,
+  fixture : Fixture,
+  timeout_ms : Int32,
+) -> ComparisonResult {
+  let moon_output = path_join(output_dir, ["\{fixture.label}.moon.html"])
+  let mammoth_output = path_join(output_dir, ["\{fixture.label}.mammoth.html"])
+  @fs.remove(moon_output, allow_missing=true)
+  @fs.remove(mammoth_output, allow_missing=true)
+
+  let moon = run_process(
+    moon_binary,
+    [fixture.path, moon_output],
+    root,
+    timeout_ms,
+  )
+  let mammoth = run_process(
+    "node",
+    [mammoth_bin, fixture.path, mammoth_output],
+    root,
+    timeout_ms,
+  )
+
+  let moon_stats = output_stats(moon_output, moon.exit_code is Some(0))
+  let mammoth_stats = output_stats(mammoth_output, mammoth.exit_code is Some(0))
+  {
+    fixture,
+    moon,
+    mammoth,
+    moon_stats,
+    mammoth_stats,
+    same_output: moon_stats.sha256 != "" &&
+    moon_stats.sha256 == mammoth_stats.sha256,
+    same_stderr: moon.stderr == mammoth.stderr,
+  }
+}
+
+///|
+async fn output_stats(path : String, should_exist : Bool) -> OutputStats {
+  if !@fs.exists(path) {
+    if should_exist {
+      fail("Expected output file does not exist: \{path}")
+    }
+    return { path, size_bytes: 0L, sha256: "", }
+  }
+  let content = @fs.read_binary(path)
+  let digest = bytes_to_hex(@sha256.sum256(content))
+  { path, size_bytes: content.length().to_int64(), sha256: digest, }
+}
+
+///|
+fn bytes_to_hex(bytes : Bytes) -> String {
+  let hex_digits = "0123456789abcdef"
+  let buf = StringBuilder(capacity=bytes.length() * 2)
+  for b in bytes {
+    let v = b.to_int()
+    buf.write_char(hex_digits[(v >> 4) & 0xF].unsafe_to_char())
+    buf.write_char(hex_digits[v & 0xF].unsafe_to_char())
+  }
+  buf.to_string()
+}
+
+///|
+fn signal_name(sig : Int32) -> String {
+  match sig {
+    2 => "SIGINT"
+    6 => "SIGABRT"
+    9 => "SIGKILL"
+    11 => "SIGSEGV"
+    15 => "SIGTERM"
+    _ => "SIG\{sig}"
+  }
+}
+
+///|
+async fn run_process(
+  command : String,
+  args : Array[String],
+  cwd : String,
+  timeout_ms : Int32,
+) -> ProcessRun {
+  let started = @async.now()
+  let res = @async.with_timeout_opt(timeout_ms, () => {
+    @process.run(
+      command,
+      args,
+      cwd~,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+  })
+  let ms = @async.now() - started
+  match res {
+    Some(done) => {
+      let stderr = @utf8.decode_lossy(done.stderr_binary())
+      if done.exit_code < 0 {
+        {
+          exit_code: None,
+          signal: Some(signal_name(-done.exit_code)),
+          ms,
+          stderr,
+        }
+      } else {
+        { exit_code: Some(done.exit_code), signal: None, ms, stderr, }
+      }
+    }
+    None => { exit_code: None, signal: Some("SIGTERM"), ms, stderr: "", }
+  }
+}
+
+///|
+async fn write_report(
+  root : String,
+  report_path : String,
+  options : Options,
+  results : Array[ComparisonResult],
+) -> Unit {
+  let lines : Array[String] = []
+  lines.push("# DOCX Stress Comparison")
+  lines.push("")
+  lines.push("Generated: \{format_iso_utc(@env.now())}")
+  lines.push("")
+  if options.refresh_corpus {
+    lines.push("Fixtures were downloaded into `_build/stress/fixtures` from:")
+    for source in source_manifests {
+      lines.push("- \{source.name}: \{source.url}")
+    }
+  } else {
+    lines.push("Fixtures are vendored under `tests/stress/fixtures`.")
+  }
+  lines.push("")
+  lines.push(
+    "| fixture | docx size | moon exit | moon ms | moon html | mammoth exit | mammoth ms | mammoth html | exact hash match | stderr match |",
+  )
+  lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
+  for result in results {
+    let cells = [
+      markdown_link(result.fixture.label, relative(root, result.fixture.path)),
+      format_bytes(result.fixture.size_bytes),
+      exit_status(result.moon),
+      result.moon.ms.to_string(),
+      format_bytes(result.moon_stats.size_bytes),
+      exit_status(result.mammoth),
+      result.mammoth.ms.to_string(),
+      format_bytes(result.mammoth_stats.size_bytes),
+      if result.same_output {
+        "yes"
+      } else {
+        "no"
+      },
+      if result.same_stderr {
+        "yes"
+      } else {
+        "no"
+      },
+    ]
+    let joined = cells.join(" | ")
+    lines.push("| \{joined} |")
+  }
+  lines.push("")
+  lines.push("## Details")
+  lines.push("")
+  for result in results {
+    lines.push("### \{result.fixture.label}")
+    lines.push("")
+    lines.push("Source: \{result.fixture.url}")
+    lines.push("")
+    lines.push("MoonBit output: `\{relative(root, result.moon_stats.path)}`")
+    lines.push("Mammoth output: `\{relative(root, result.mammoth_stats.path)}`")
+    lines.push("")
+    lines.push(
+      "MoonBit stderr: \{code_or_dash(trim_for_report(result.moon.stderr))}",
+    )
+    lines.push(
+      "Mammoth stderr: \{code_or_dash(trim_for_report(result.mammoth.stderr))}",
+    )
+    lines.push("")
+  }
+  @fs.write_text(report_path, lines.join("\n") + "\n")
+}
+
+///|
+fn exit_status(result : ProcessRun) -> String {
+  match result.signal {
+    Some(sig) => sig
+    None =>
+      match result.exit_code {
+        Some(code) => code.to_string()
+        None => "unknown"
+      }
+  }
+}
+
+///|
+fn format_bytes(bytes : Int64) -> String {
+  if bytes < 1024L {
+    return "\{bytes} B"
+  }
+  if bytes < 1024L * 1024L {
+    let tenths = (bytes * 10L + 512L) / 1024L
+    let whole = tenths / 10L
+    let frac = tenths % 10L
+    return "\{whole}.\{frac} KB"
+  }
+  let denom = 1024L * 1024L
+  let hundredths = (bytes * 100L + denom / 2L) / denom
+  let whole = hundredths / 100L
+  let frac = hundredths % 100L
+  "\{whole}.\{pad2(frac.to_int())} MB"
+}
+
+///|
+fn pad2(n : Int32) -> String {
+  if n < 10 {
+    "0\{n}"
+  } else {
+    n.to_string()
+  }
+}
+
+///|
+fn pad3(n : Int32) -> String {
+  if n < 10 {
+    "00\{n}"
+  } else if n < 100 {
+    "0\{n}"
+  } else {
+    n.to_string()
+  }
+}
+
+///|
+fn pad4(n : Int32) -> String {
+  if n < 10 {
+    "000\{n}"
+  } else if n < 100 {
+    "00\{n}"
+  } else if n < 1000 {
+    "0\{n}"
+  } else {
+    n.to_string()
+  }
+}
+
+///|
+fn format_iso_utc(epoch_ms : UInt64) -> String {
+  let total_ms = epoch_ms.reinterpret_as_int64()
+  let ms = (total_ms % 1000L).to_int()
+  let total_sec = total_ms / 1000L
+  let sec = (total_sec % 60L).to_int()
+  let total_min = total_sec / 60L
+  let min = (total_min % 60L).to_int()
+  let total_hours = total_min / 60L
+  let hour = (total_hours % 24L).to_int()
+  let z = total_hours / 24L + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let mut y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = (doy - (153L * mp + 2L) / 5L + 1L).to_int()
+  let m = (if mp < 10L { mp + 3L } else { mp - 9L }).to_int()
+  if m <= 2 {
+    y += 1L
+  }
+  "\{pad4(y.to_int())}-\{pad2(m)}-\{pad2(d)}T\{pad2(hour)}:\{pad2(min)}:\{pad2(sec)}.\{pad3(ms)}Z"
+}
+
+///|
+fn markdown_link(text : String, href : String) -> String {
+  "[\{escape_pipe(text)}](\{href})"
+}
+
+///|
+fn escape_pipe(text : String) -> String {
+  text.replace_all(old="|", new="\\|")
+}
+
+///|
+fn code_or_dash(text : String) -> String {
+  if text == "" {
+    "-"
+  } else {
+    let escaped = text.replace_all(old="`", new="'")
+    "`\{escaped}`"
+  }
+}
+
+///|
+fn trim_for_report(text : String) -> String {
+  let buf = StringBuilder()
+  let mut in_ws = false
+  let mut has_content = false
+  for ch in text {
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+      if has_content {
+        in_ws = true
+      }
+    } else {
+      if in_ws {
+        buf.write_char(' ')
+        in_ws = false
+      }
+      buf.write_char(ch)
+      has_content = true
+    }
+  }
+  let normalized = buf.to_string()
+  if normalized.char_length() > 240 {
+    prefix_chars(normalized, 237) + "..."
+  } else {
+    normalized
+  }
+}
+
+///|
+fn relative(root : String, path : String) -> String {
+  let prefix = root + "/"
+  if path.has_prefix(prefix) {
+    path[prefix.length():].to_owned()
+  } else {
+    path
+  }
+}

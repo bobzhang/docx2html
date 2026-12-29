@@ -20,7 +20,7 @@ Mammoth's dynamic JS surface.
 | XML/ZIP helpers | Covered | Includes namespace mapping, `mc:AlternateContent`, XML writing quirks, path helpers, content types, relationships, and ZIP reads. |
 | Native CLI | Covered | Supports stdout, output file, output dir image extraction, markdown output, style-map files, pretty HTML, and Mammoth-style option forms. |
 | Upstream fixtures | Covered | All `.docx` fixtures under `.repos/mammoth/test/test-data` are vendored into tests; `empty.zip` is used for invalid-docx coverage. |
-| Large DOCX stress comparison | Covered | `scripts/stress_compare.mjs` uses vendored docx-corpus fixtures by default, can refresh a public corpus sample into `_build/stress`, and compares CLI output hashes/stderr against `.repos/mammoth`. |
+| Large DOCX stress comparison | Covered | `scripts/stress_compare.mbtx` uses vendored docx-corpus fixtures by default, can refresh a public corpus sample into `_build/stress`, and compares CLI output hashes/stderr against `.repos/mammoth`. |
 
 ## Carried Fixtures
 
@@ -65,7 +65,7 @@ moon info && moon fmt
 moon test --target native
 moon check --target native --warn-list +73
 moon check --target all --warn-list +73
-node scripts/stress_compare.mjs
+moon run scripts/stress_compare.mbtx
 git diff --check
 ```
 
