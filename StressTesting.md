@@ -11,13 +11,13 @@ The committed fixtures are listed with source URLs and SHA-256 hashes in
 ## Command
 
 ```bash
-node scripts/stress_compare.mjs
+moon run scripts/stress_compare.mbtx
 ```
 
 To discover and download a fresh corpus sample into ignored `_build` storage:
 
 ```bash
-node scripts/stress_compare.mjs --refresh-corpus --count 5 --max-probe 160 --timeout-ms 180000
+moon run scripts/stress_compare.mbtx -- --refresh-corpus --count 5 --max-probe 160 --timeout-ms 180000
 ```
 
 The refresh mode probes URLs from each English docx-corpus manifest below,
