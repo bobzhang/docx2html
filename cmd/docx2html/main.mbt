@@ -39,7 +39,7 @@ async fn main_async() -> Unit {
       write_stderr(message + "\n")
       exit_process(1)
     }
-    @os_error.OSError(_) as err => {
+    @os_error.OsError(_) as err => {
       write_stderr("docx2html: " + err.to_string() + "\n")
       exit_process(1)
     }
@@ -185,8 +185,7 @@ async fn run_conversion(options : CliOptions) -> Unit {
     write_stderr(format_message(message) + "\n")
   }
   match output_path(options) {
-    Some(path) =>
-      @afs.write_file(path, result.value, create_mode=CreateOrTruncate)
+    Some(path) => @afs.write_text(path, result.value)
     None => write_stdout(result.value)
   }
 }
@@ -194,10 +193,10 @@ async fn run_conversion(options : CliOptions) -> Unit {
 ///|
 async fn render_conversion(options : CliOptions) -> @docx.ConversionResult {
   let style_map = match options.style_map_path {
-    Some(path) => @docx.read_style_map_string(@afs.read_file(path).text())
+    Some(path) => @docx.read_style_map_string(@afs.read_text(path))
     None => []
   }
-  let docx = @afs.read_file(options.input_path).binary()
+  let docx = @afs.read_binary(options.input_path)
   let convert_image = match options.output_dir {
     Some(output_dir) => output_dir_image_converter(output_dir)
     None => @docx.data_uri_image_converter
@@ -309,12 +308,12 @@ fn format_message(message : @docx.Message) -> String {
 
 ///|
 async fn write_stdout(content : String) -> Unit {
-  @stdio.stdout.write(content)
+  @stdio.stdout.text.write(content)
 }
 
 ///|
 async fn write_stderr(content : String) -> Unit {
-  @stdio.stderr.write(content)
+  @stdio.stderr.text.write(content)
 }
 
 ///|

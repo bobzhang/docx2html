@@ -1,9 +1,9 @@
 import {
-  "moonbitlang/async",
+  "moonbitlang/core/async",
   "bobzhang/docx2html" @docx,
-  "moonbitlang/async/fs" @afs,
-  "moonbitlang/async/os_error",
-  "moonbitlang/async/stdio",
+  "moonbitlang/core/async/fs" @afs,
+  "moonbitlang/core/async/os_error",
+  "moonbitlang/core/async/stdio",
   "moonbitlang/core/argparse",
   "moonbitlang/core/env",
   "moonbitlang/x/fs",
